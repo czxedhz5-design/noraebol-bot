@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""
+노래볼 - 가벼운 디스코드 음악 봇 (DisHost 무료 플랜용)
+- 슬래시 명령어만 사용합니다. 접두사 명령어는 없습니다.
+- /재생 : 노래 제목 또는 유튜브 / 유튜브 뮤직 / 사운드클라우드 링크 재생
+- /건너뛰기 : 지금 재생 중인 곡을 건너뜁니다
+- /정지 : 재생을 멈추고 음성 채널에서 나갑니다
+- 토큰은 환경 변수 DISCORD_TOKEN에서만 읽습니다. 코드에 토큰을 적지 마세요.
+- 데이터베이스가 없습니다. 대기열은 메모리(딕셔너리)에만 있습니다.
+"""
+import asyncio
+import logging
+import os
+import shutil
+import sys
+
+import discord
+import yt_dlp
+from discord import app_commands
+from discord.ext import commands
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+log = logging.getLogger("noraebol")
+
+TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
+
+# yt-dlp: 다운로드하지 않고 스트리밍만 합니다.
+YTDL_OPTIONS = {
+    "format": "bestaudio/best",
+    "quiet": True,
+    "noplaylist": True,
+    "default_search": "ytsearch",
+    "extract_flat": False,
+    "no_warnings": True,
+    "source_address": "0.0.0.0",
+    # 유튜브가 가끔 봇 차단을 걸 수 있습니다. 쿠키는 사용하지 않습니다.
+    "retries": 2,
+}
+
+FFMPEG_BEFORE_OPTIONS = (
+    "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+)
+FFMPEG_OPTIONS = {"before_options": FFMPEG_BEFORE_OPTIONS, "options": "-vn"}
+
+intents = discord.Intents.default()
+# 음성 채널 참가 여부를 확인하는 데 필요합니다.
+intents.voice_states = True
+# 슬래시 명령어만 쓰므로 message_content는 필요하지 않습니다.
+
+bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+
+# 길드 ID -> 대기 중인 곡 목록 (메모리 전용, 재시작하면 사라집니다)
+queues: dict[int, list[dict]] = {}
+# 길드 ID -> 지금 재생 중인 곡
+now_playing: dict[int, dict] = {}
+# 길드 ID -> 알림을 보낼 텍스트 채널 ID
+text_channels: dict[int, int] = {}
+
+
+def _is_url(text: str) -> bool:
+    return text.startswith("http://") or text.startswith("https://")
+
+
+async def fetch_song(query: str) -> dict:
+    """제목/링크를 받아 yt-dlp로 오디오 정보를 가져옵니다. (블로킹 작업이라 스레드에서 실행)"""
+    search = query if _is_url(query) else f"ytsearch1:{query}"
+
+    def _extract():
+        with yt_dlp.YoutubeDL(YTDL_OPTIONS) as ydl:
+            return ydl.extract_info(search, download=False)
+
+    info = await asyncio.to_thread(_extract)
+    if not info:
+        raise ValueError("검색 결과가 없습니다.")
+    # ytsearch 결과는 entries 안에 들어 있습니다.
+    if "entries" in info:
+        entries = [e for e in info["entries"] if e]
+        if not entries:
+            raise ValueError("검색 결과가 없습니다.")
+        info = entries[0]
+    audio_url = info.get("url")
+    if not audio_url:
+        raise ValueError("오디오 주소를 가져오지 못했습니다.")
+    return {
+        "title": info.get("title") or query,
+        "url": audio_url,
+        "webpage_url": info.get("webpage_url") or query,
+        "duration": info.get("duration"),
+    }
+
+
+def format_duration(seconds) -> str:
+    if not seconds:
+        return ""
+    seconds = int(seconds)
+    m, s = divmod(seconds, 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+def play_next(guild_id: int, voice_client: discord.VoiceClient) -> None:
+    """대기열의 다음 곡을 재생합니다. after 콜백에서 호출되므로 별도 태스크로 띄웁니다."""
+    if not voice_client or not voice_client.is_connected():
+        queues.pop(guild_id, None)
+        now_playing.pop(guild_id, None)
+        return
+    queue = queues.get(guild_id, [])
+    if not queue:
+        now_playing.pop(guild_id, None)
+        return
+    song = queue.pop(0)
+    now_playing[guild_id] = song
+    try:
+        source = discord.FFmpegPCMAudio(song["url"], **FFMPEG_OPTIONS)
+    except Exception:  # ffmpeg가 없거나 오디오 주소를 열 수 없는 경우
+        log.exception("FFmpeg 오디오를 만들지 못했습니다.")
+        bot.loop.create_task(_announce(guild_id, "오디오를 시작하지 못했습니다. ffmpeg가 설치되어 있는지 확인해 주세요."))
+        return
+
+    def _after(error):
+        if error:
+            log.warning("재생 중 오류: %s", error)
+        # 다음 곡은 이벤트 루프에서 재생합니다.
+        bot.loop.call_soon_threadsafe(
+            lambda: asyncio.ensure_future(_play_next_async(guild_id))
+        )
+
+    voice_client.play(source, after=_after)
+    duration = format_duration(song.get("duration"))
+    suffix = f" ({duration})" if duration else ""
+    bot.loop.create_task(
+        _announce(guild_id, f"지금 재생 중: **{song['title']}**{suffix}")
+    )
+
+
+async def _play_next_async(guild_id: int) -> None:
+    guild = bot.get_guild(guild_id)
+    if not guild:
+        return
+    voice_client = guild.voice_client
+    if voice_client:
+        play_next(guild_id, voice_client)
+
+
+async def _announce(guild_id: int, message: str) -> None:
+    channel_id = text_channels.get(guild_id)
+    if not channel_id:
+        return
+    channel = bot.get_channel(channel_id)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(channel_id)
+        except Exception:
+            return
+    try:
+        await channel.send(message)
+    except Exception:
+        log.warning("알림을 보내지 못했습니다. (길드 %s)", guild_id)
+
+
+@bot.event
+async def on_ready():
+    try:
+        synced = await bot.tree.sync()
+        log.info("슬래시 명령어 %d개를 동기화했습니다.", len(synced))
+    except Exception:
+        log.exception("슬래시 명령어 동기화에 실패했습니다.")
+    log.info("%s 로 로그인했습니다. (ID: %s)", bot.user, bot.user.id if bot.user else "?")
+    if not shutil.which("ffmpeg"):
+        log.warning("ffmpeg를 찾지 못했습니다. 음악 재생이 안 될 수 있습니다.")
+    else:
+        log.info("ffmpeg를 찾았습니다: %s", shutil.which("ffmpeg"))
+
+
+@bot.tree.command(name="재생", description="노래 제목 또는 유튜브 / 사운드클라우드 링크를 재생합니다")
+@app_commands.describe(query="노래 제목, 또는 유튜브 / 유튜브 뮤직 / 사운드클라우드 링크")
+async def play_command(interaction: discord.Interaction, query: str):
+    # yt-dlp 검색에 시간이 걸릴 수 있어 먼저 응답을 미룹니다.
+    await interaction.response.defer()
+    member = interaction.user
+    voice_state = getattr(member, "voice", None)
+    if not voice_state or not voice_state.channel:
+        await interaction.followup.send(
+            "먼저 음성 채널에 들어가 주세요. 그 다음에 /재생을 입력하면 제가 그 채널로 들어갈게요."
+        )
+        return
+
+    channel = voice_state.channel
+    guild_id = interaction.guild_id
+    if guild_id is None:
+        await interaction.followup.send("이 명령어는 서버 안에서만 쓸 수 있어요.")
+        return
+    text_channels[guild_id] = interaction.channel_id
+
+    try:
+        song = await fetch_song(query.strip())
+    except Exception as exc:
+        log.warning("곡 검색 실패 (%s): %s", query, exc)
+        await interaction.followup.send(
+            "그 노래를 찾지 못했어요. 제목을 다시 입력하거나, 유튜브 / 사운드클라우드 링크를 그대로 붙여넣어 보세요.\n"
+            "유튜브가 가끔 봇 접속을 막을 때가 있는데, 그럴 때는 사운드클라우드나 직접 오디오 링크가 더 잘 될 수 있어요."
+        )
+        return
+
+    voice_client = interaction.guild.voice_client
+    if voice_client is None:
+        try:
+            voice_client = await channel.connect()
+        except Exception:
+            log.exception("음성 채널 접속 실패")
+            await interaction.followup.send(
+                "음성 채널에 들어가지 못했어요. 제가 그 채널에 들어갈 권한(연결하기, 말하기)이 있는지 확인해 주세요."
+            )
+            return
+    elif voice_client.channel != channel:
+        try:
+            await voice_client.move_to(channel)
+        except Exception:
+            log.exception("음성 채널 이동 실패")
+            await interaction.followup.send("음성 채널로 이동하지 못했어요.")
+            return
+
+    queue = queues.setdefault(guild_id, [])
+    if voice_client.is_playing() or voice_client.is_paused() or queue:
+        queue.append(song)
+        await interaction.followup.send(
+            f"대기열에 추가했어요: **{song['title']}** (대기 {len(queue)}곡)"
+        )
+        return
+
+    # 바로 재생합니다.
+    queue.append(song)
+    play_next(guild_id, voice_client)
+    duration = format_duration(song.get("duration"))
+    suffix = f" ({duration})" if duration else ""
+    await interaction.followup.send(
+        f"재생합니다: **{song['title']}**{suffix}"
+    )
+
+
+@bot.tree.command(name="건너뛰기", description="지금 재생 중인 곡을 건너뜁니다")
+async def skip_command(interaction: discord.Interaction):
+    voice_client = interaction.guild.voice_client if interaction.guild else None
+    if not voice_client or not voice_client.is_playing():
+        await interaction.response.send_message("지금 재생 중인 곡이 없어요.")
+        return
+    # stop()을 부르면 after 콜백이 다음 곡을 재생합니다.
+    voice_client.stop()
+    await interaction.response.send_message("다음 곡으로 건너뜁니다.")
+
+
+@bot.tree.command(name="정지", description="재생을 멈추고 음성 채널에서 나갑니다")
+async def stop_command(interaction: discord.Interaction):
+    guild_id = interaction.guild_id
+    if guild_id is not None:
+        queues.pop(guild_id, None)
+        now_playing.pop(guild_id, None)
+    voice_client = interaction.guild.voice_client if interaction.guild else None
+    if voice_client and voice_client.is_connected():
+        await voice_client.disconnect()
+    await interaction.response.send_message("재생을 멈추고 나갑니다.")
+
+
+def main() -> int:
+    if not TOKEN:
+        print(
+            "DISCORD_TOKEN 환경 변수가 없습니다.\n"
+            "DisHost 대시보드에서 환경 변수 DISCORD_TOKEN에 봇 토큰을 설정한 뒤 다시 실행해 주세요.\n"
+            "토큰을 코드에 직접 적으면 안 됩니다.",
+            file=sys.stderr,
+        )
+        return 2
+    if not shutil.which("ffmpeg"):
+        print(
+            "경고: ffmpeg를 찾지 못했습니다. 음악 재생이 안 될 수 있습니다.",
+            file=sys.stderr,
+        )
+    bot.run(TOKEN)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
