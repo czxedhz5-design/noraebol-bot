@@ -288,11 +288,24 @@ async def play_song_query(
 
     voice_client = guild.voice_client
     if voice_client is None:
-        try:
-            voice_client = await channel.connect()
-        except Exception:
-            log.exception("음성 채널 접속 실패")
-            return "음성 채널에 들어가지 못했어요. 제가 그 채널에 들어갈 권한(연결하기, 말하기)이 있는지 확인해 주세요."
+        # 디스코드 음성 서버 연결이 가끔 한 번에 안 될 때가 있어서 3번까지 다시 시도합니다.
+        # (2026-12-11 로그: WSServerHandshakeError 404 - 음성 게이트웨이 연결 실패)
+        last_exc = None
+        for attempt in range(3):
+            try:
+                voice_client = await channel.connect()
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                log.warning("음성 채널 접속 실패 (%d/3): %s", attempt + 1, exc)
+                await asyncio.sleep(3)
+        if voice_client is None:
+            log.exception("음성 채널 접속 실패", exc_info=last_exc)
+            return (
+                "음성 채널에 들어가지 못했어요. 디스코드 음성 서버 연결이 안 된 거예요. "
+                "잠깐 기다렸다 다시 해보거나, 다른 음성 채널에서 해보세요. "
+                "그래도 안 되면 그 음성 채널에서 노래볼에게 '연결하기'와 '말하기' 권한이 있는지 확인해 주세요."
+            )
     elif voice_client.channel != channel:
         try:
             await voice_client.move_to(channel)
