@@ -13,10 +13,13 @@
 - 데이터베이스가 없습니다. 대기열은 메모리(딕셔너리)에만 있습니다.
 """
 import asyncio
+import json
 import logging
 import os
 import shutil
 import sys
+import urllib.parse
+import urllib.request
 
 import discord
 import yt_dlp
@@ -73,18 +76,14 @@ def _is_url(text: str) -> bool:
     return text.startswith("http://") or text.startswith("https://")
 
 
-async def fetch_song(query: str) -> dict:
-    """제목/링크를 받아 yt-dlp로 오디오 정보를 가져옵니다. (블로킹 작업이라 스레드에서 실행)"""
-    search = query if _is_url(query) else f"ytsearch1:{query}"
+def _extract_with(opts: dict, search: str):
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info(search, download=False)
 
-    def _extract():
-        with yt_dlp.YoutubeDL(YTDL_OPTIONS) as ydl:
-            return ydl.extract_info(search, download=False)
 
-    info = await asyncio.to_thread(_extract)
+def _pick_entry(info):
     if not info:
         raise ValueError("검색 결과가 없습니다.")
-    # ytsearch 결과는 entries 안에 들어 있습니다.
     if "entries" in info:
         entries = [e for e in info["entries"] if e]
         if not entries:
@@ -93,12 +92,98 @@ async def fetch_song(query: str) -> dict:
     audio_url = info.get("url")
     if not audio_url:
         raise ValueError("오디오 주소를 가져오지 못했습니다.")
-    return {
-        "title": info.get("title") or query,
-        "url": audio_url,
-        "webpage_url": info.get("webpage_url") or query,
-        "duration": info.get("duration"),
-    }
+    return info
+
+
+async def fetch_song(query: str) -> dict:
+    """제목/링크를 받아 오디오 정보를 가져옵니다. (블로킹 작업이라 스레드에서 실행)
+
+    유튜브가 이 서버를 봇으로 의심해 막을 때가 있어서(2026-12-11 FadeHost
+    로그: "Sign in to confirm you're not a bot"), 순서대로 우회합니다.
+    1) 유튜브 플레이어 클라이언트를 바꿔가며 시도
+    2) SoundCloud 검색
+    3) Piped API로 오디오 주소 직접 가져오기
+    """
+    query = query.strip()
+    is_url = _is_url(query)
+    search = query if is_url else f"ytsearch1:{query}"
+    last_err = "유튜브 검색 실패"
+
+    # 1) 유튜브: 플레이어 클라이언트 순회
+    for pc in ("android", "web", "ios", "tv", "web_safari", "mweb", "tv_embedded"):
+        opts = dict(YTDL_OPTIONS)
+        opts["extractor_args"] = {"youtube": {"player_client": [pc]}}
+        try:
+            info = await asyncio.to_thread(_extract_with, opts, search)
+            info = _pick_entry(info)
+            log.info("유튜브 재생 (%s): %s", pc, info.get("title"))
+            return {
+                "title": info.get("title") or query,
+                "url": info["url"],
+                "webpage_url": info.get("webpage_url") or query,
+                "duration": info.get("duration"),
+            }
+        except Exception as exc:  # noqa: BLE001
+            last_err = str(exc)
+            log.warning("유튜브 검색 실패 (%s): %s", pc, last_err)
+
+    # 2) SoundCloud 검색 (제목 검색일 때만)
+    if not is_url:
+        try:
+            info = await asyncio.to_thread(
+                _extract_with, YTDL_OPTIONS, f"scsearch1:{query}"
+            )
+            info = _pick_entry(info)
+            log.info("SoundCloud 우회 성공: %s", info.get("title"))
+            return {
+                "title": info.get("title") or query,
+                "url": info["url"],
+                "webpage_url": info.get("webpage_url") or query,
+                "duration": info.get("duration"),
+            }
+        except Exception as exc:  # noqa: BLE001
+            last_err = str(exc)
+            log.warning("SoundCloud 우회 실패: %s", last_err)
+
+    # 3) Piped API (제목 검색일 때만)
+    if not is_url:
+        for base in ("https://piped.video", "https://piped.adminforge.de"):
+            try:
+                def _piped():
+                    qs = urllib.parse.urlencode({"q": query, "filter": "videos"})
+                    with urllib.request.urlopen(
+                        base + "/api/v1/search?" + qs, timeout=15
+                    ) as r:
+                        items = json.load(r)
+                    vid = None
+                    for it in items:
+                        if it.get("type") == "stream" and str(
+                            it.get("url", "")
+                        ).startswith("/watch?v="):
+                            vid = it["url"].split("v=")[1].split("&")[0]
+                            break
+                    if not vid:
+                        raise ValueError("Piped 검색 결과 없음")
+                    with urllib.request.urlopen(
+                        base + "/api/v1/streams/" + vid, timeout=15
+                    ) as r:
+                        return json.load(r)
+
+                st = await asyncio.to_thread(_piped)
+                aud = (st.get("audioStreams") or [None])[0]
+                if aud and aud.get("url"):
+                    log.info("Piped 우회 성공: %s", st.get("title", query))
+                    return {
+                        "title": st.get("title", query),
+                        "url": aud["url"],
+                        "webpage_url": "https://www.youtube.com/watch?v=" + st.get("id", ""),
+                        "duration": st.get("duration"),
+                    }
+            except Exception as exc:  # noqa: BLE001
+                last_err = str(exc)
+                log.warning("Piped 우회 실패(%s): %s", base, last_err)
+
+    raise ValueError(f"노래를 가져오지 못했어요. (유튜브 차단: {last_err[:100]})")
 
 
 def format_duration(seconds) -> str:
@@ -335,6 +420,17 @@ async def ensure_music_channel(guild: discord.Guild) -> discord.TextChannel | No
             log.exception("음악 채널을 만들지 못했습니다. (길드 %s)", guild.id)
             return None
     text_channels[guild.id] = channel.id
+    # 재시작할 때마다 패널이 중복으로 쌓이지 않게, 이미 있는 패널은 다시 보내지 않습니다.
+    try:
+        async for message in channel.history(limit=20):
+            if message.author == bot.user and any(
+                embed.title == "🎵 노래볼 음악 채널" for embed in message.embeds
+            ):
+                return channel
+    except discord.Forbidden:
+        log.warning("음악 채널 메시지를 확인할 권한이 없습니다. (길드 %s)", guild.id)
+    except discord.HTTPException:
+        log.exception("음악 채널 메시지를 확인하지 못했습니다. (길드 %s)", guild.id)
     try:
         await channel.send(embed=make_control_embed(), view=MusicControlView())
     except discord.Forbidden:
